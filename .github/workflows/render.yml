@@ -1,0 +1,60 @@
+name: render-lalten
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "quality tier (draft|fast|good|final)"
+        default: "final"
+jobs:
+  chunk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: install ffmpeg + playwright chromium
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y ffmpeg
+          npm i --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: render frames
+        env:
+          APP: lalten
+          PART: ${{ matrix.part }}
+          TIER: ${{ github.event.inputs.tier || 'final' }}
+        run: |
+          A=$((PART*150)); B=$((A+150))
+          node lalten/tools/render_job.cjs --tier "$TIER" --from $A --to $B --seg 50 --out out/part_$PART.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: lalten/out/part_${{ matrix.part }}.mp4
+          if-no-files-found: error
+  assemble:
+    needs: chunk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - name: join parts, check size, publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y ffmpeg
+          for i in 0 1 2 3 4 5 6 7; do echo "file '$PWD/parts/part-$i/part_$i.mp4'"; done > list.txt
+          ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -c copy -movflags +faststart lalten_full.mp4
+          SZ=$(stat -c%s lalten_full.mp4); echo "size bytes: $SZ"
+          if [ "$SZ" -gt 29000000 ]; then
+            ffmpeg -y -loglevel error -i lalten_full.mp4 -c:v libx264 -preset slow -b:v 5600k -maxrate 6500k -bufsize 12000k -pix_fmt yuv420p -movflags +faststart lalten_final.mp4
+          else cp lalten_full.mp4 lalten_final.mp4; fi
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 lalten_final.mp4
+          gh release create "lalten-${{ github.run_number }}" lalten_final.mp4 --repo "${{ github.repository }}" --title "Lalten (silent, 40s)" --notes "Rendered on GitHub Actions in 8 parallel parts."
